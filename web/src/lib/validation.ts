@@ -29,6 +29,13 @@ export const draftSchema = z
   })
   .strict();
 
+export const entryDraftEnvelopeSchema = z
+  .object({
+    form_version_id: uuidSchema,
+    data: z.record(z.string(), z.unknown()),
+  })
+  .strict();
+
 export const objectPathSchema = z
   .string()
   .max(200)
