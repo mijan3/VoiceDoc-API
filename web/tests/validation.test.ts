@@ -1,6 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { createFormSchema, draftSchema, isSameOrigin, salesSchema, objectPathSchema } from "../src/lib/validation";
+import {
+  createFormSchema,
+  draftSchema,
+  isSameOrigin,
+  objectPathSchema,
+  salesSchema,
+  transcribeRequestSchema,
+} from "../src/lib/validation";
+
 const sale = { customer_name: "Rahim", product: "Notebook", quantity: 2, unit_price: 50 };
+const validPath = "11111111-1111-4111-8111-111111111111/22222222-2222-4222-8222-222222222222.webm";
+
 describe("Sales validation", () => {
   it("defaults absent payment information to Unknown", () => expect(salesSchema.parse(sale).payment_status).toBe("Unknown"));
   it("accepts zero price", () => expect(salesSchema.safeParse({ ...sale, unit_price: 0 }).success).toBe(true));
@@ -12,9 +22,20 @@ describe("Sales validation", () => {
   it("rejects empty title", () => expect(createFormSchema.safeParse({ title: " " }).success).toBe(false));
   it("rejects invalid form version", () => expect(draftSchema.safeParse({ form_version_id: "wrong", data: sale }).success).toBe(false));
 });
+
 describe("Request boundaries", () => {
   it("accepts exact configured origin", () => expect(isSameOrigin("http://localhost:3000", "http://localhost:3000")).toBe(true));
   it("rejects foreign origin", () => expect(isSameOrigin("https://evil.example", "http://localhost:3000")).toBe(false));
   it("rejects missing origin", () => expect(isSameOrigin(null, "http://localhost:3000")).toBe(false));
   it("rejects traversal paths", () => expect(objectPathSchema.safeParse("../other.wav").success).toBe(false));
+  it("defaults transcription language to auto for a valid private audio path", () => {
+    expect(transcribeRequestSchema.parse({ path: validPath })).toEqual({
+      path: validPath,
+      language: "auto",
+    });
+  });
+  it("rejects unsupported transcription languages and unknown fields", () => {
+    expect(transcribeRequestSchema.safeParse({ path: validPath, language: "es" }).success).toBe(false);
+    expect(transcribeRequestSchema.safeParse({ path: validPath, owner_id: "forged" }).success).toBe(false);
+  });
 });

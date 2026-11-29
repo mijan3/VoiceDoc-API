@@ -43,6 +43,13 @@ export const objectPathSchema = z
     /^[0-9a-f-]{36}\/[0-9a-f-]{36}\.(wav|mp3|ogg|webm)$/i,
   );
 
+export const transcribeRequestSchema = z
+  .object({
+    path: objectPathSchema,
+    language: z.enum(["auto", "bn", "en"]).default("auto"),
+  })
+  .strict();
+
 export function isSameOrigin(
   origin: string | null,
   allowed: string,
