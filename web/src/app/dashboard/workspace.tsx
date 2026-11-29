@@ -33,8 +33,9 @@ type FormRow = {
 type EntryRow = {
   id: string;
   form_version_id?: string;
-  status: string;
+  status: "draft" | "confirmed" | string;
   data: Record<string, unknown>;
+  confirmed_at?: string | null;
   created_at?: string;
 };
 
@@ -51,6 +52,12 @@ type TranscriptState = {
   model: string;
   language: string | null;
   duration: number | null;
+};
+
+type ExtractionFeedbackState = {
+  model: string;
+  missingRequired: string[];
+  warnings: string[];
 };
 
 type BuilderField = {
@@ -105,6 +112,8 @@ const LANGUAGE_LABELS: Record<TranscriptionLanguageOption, string> = {
 
 const button =
   "rounded bg-blue-700 px-4 py-2 text-sm font-medium text-white disabled:opacity-50";
+const confirmButton =
+  "rounded bg-emerald-700 px-3.5 py-1.5 text-sm font-medium text-white disabled:opacity-50";
 const secondaryButton =
   "rounded border border-slate-400 bg-white px-3 py-1.5 text-sm font-medium text-slate-900 disabled:opacity-50";
 const dangerButton =
@@ -135,6 +144,78 @@ function definitionToBuilderFields(definition: FormDefinition): BuilderField[] {
   }));
 }
 
+function dataToFormState(
+  definition: FormDefinition,
+  data: Record<string, unknown>,
+): Record<string, string | boolean> {
+  const next: Record<string, string | boolean> = {};
+  for (const field of definition.fields) {
+    const val = data[field.name];
+    if (field.type === "boolean") {
+      next[field.name] = Boolean(val);
+    } else if (val !== undefined && val !== null) {
+      next[field.name] = String(val);
+    } else {
+      next[field.name] = "";
+    }
+  }
+  return next;
+}
+
+function formStateToPayload(
+  definition: FormDefinition,
+  values: Record<string, string | boolean>,
+): { payload: Record<string, unknown>; issues: ValidationIssue[] } {
+  const payload: Record<string, unknown> = {};
+  const issues: ValidationIssue[] = [];
+
+  for (const field of definition.fields) {
+    const raw = values[field.name];
+
+    if (field.type === "boolean") {
+      payload[field.name] = Boolean(raw);
+      continue;
+    }
+
+    const strVal = typeof raw === "string" ? raw.trim() : "";
+    if (strVal === "") {
+      if (field.required) {
+        issues.push({
+          field: field.name,
+          message: `${field.label} is required.`,
+        });
+      }
+      continue;
+    }
+
+    if (field.type === "integer") {
+      const parsed = Number(strVal);
+      if (!Number.isInteger(parsed)) {
+        issues.push({
+          field: field.name,
+          message: `${field.label} must be a whole number.`,
+        });
+        continue;
+      }
+      payload[field.name] = parsed;
+    } else if (field.type === "number") {
+      const parsed = Number(strVal);
+      if (!Number.isFinite(parsed)) {
+        issues.push({
+          field: field.name,
+          message: `${field.label} must be a valid number.`,
+        });
+        continue;
+      }
+      payload[field.name] = parsed;
+    } else {
+      payload[field.name] = strVal;
+    }
+  }
+
+  return { payload, issues };
+}
+
 function pickSupportedRecorderMime(): {
   recorderMime: string;
   baseMime: string;
@@ -145,9 +226,17 @@ function pickSupportedRecorderMime(): {
   }
 
   const candidates = [
-    { recorderMime: "audio/webm;codecs=opus", baseMime: "audio/webm", extension: "webm" },
+    {
+      recorderMime: "audio/webm;codecs=opus",
+      baseMime: "audio/webm",
+      extension: "webm",
+    },
     { recorderMime: "audio/webm", baseMime: "audio/webm", extension: "webm" },
-    { recorderMime: "audio/ogg;codecs=opus", baseMime: "audio/ogg", extension: "ogg" },
+    {
+      recorderMime: "audio/ogg;codecs=opus",
+      baseMime: "audio/ogg",
+      extension: "ogg",
+    },
     { recorderMime: "audio/ogg", baseMime: "audio/ogg", extension: "ogg" },
   ];
 
@@ -187,6 +276,9 @@ export default function Workspace({ email }: { email: string }) {
     useState<TranscriptionLanguageOption>("auto");
   const [transcriptResult, setTranscriptResult] =
     useState<TranscriptState | null>(null);
+  const [extractTranscriptInput, setExtractTranscriptInput] = useState("");
+  const [extractionFeedback, setExtractionFeedback] =
+    useState<ExtractionFeedbackState | null>(null);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
@@ -205,12 +297,20 @@ export default function Workspace({ email }: { email: string }) {
   ]);
   const [builderErrors, setBuilderErrors] = useState<ValidationIssue[]>([]);
 
-  // Dynamic entry state
+  // Dynamic entry & human review state
   const [selectedVersionId, setSelectedVersionId] = useState("");
   const [entryValues, setEntryValues] = useState<
     Record<string, string | boolean>
   >({});
   const [entryErrors, setEntryErrors] = useState<ValidationIssue[]>([]);
+  const [entryFilter, setEntryFilter] = useState<"all" | "draft" | "confirmed">(
+    "all",
+  );
+  const [reviewingEntryId, setReviewingEntryId] = useState<string | null>(null);
+  const [reviewValues, setReviewValues] = useState<
+    Record<string, string | boolean>
+  >({});
+  const [reviewErrors, setReviewErrors] = useState<ValidationIssue[]>([]);
 
   async function reload() {
     const [f, e, a] = await Promise.all([
@@ -275,6 +375,17 @@ export default function Workspace({ email }: { email: string }) {
     [forms],
   );
 
+  const definitionByVersionId = useMemo(() => {
+    const map = new Map<string, FormDefinition>();
+    for (const item of allVersions) {
+      const def = isFormJsonSchema(item.schema_json)
+        ? parseFormDefinitionFromJsonSchema(item.schema_json, item.formTitle)
+        : { ...FIXED_SALES_FORM_DEFINITION, title: item.formTitle };
+      map.set(item.versionId, def);
+    }
+    return map;
+  }, [allVersions]);
+
   const activeVersion = useMemo(() => {
     if (allVersions.length === 0) return null;
     return (
@@ -285,17 +396,8 @@ export default function Workspace({ email }: { email: string }) {
 
   const activeEntryDefinition = useMemo<FormDefinition | null>(() => {
     if (!activeVersion) return null;
-    if (isFormJsonSchema(activeVersion.schema_json)) {
-      return parseFormDefinitionFromJsonSchema(
-        activeVersion.schema_json,
-        activeVersion.formTitle,
-      );
-    }
-    return {
-      ...FIXED_SALES_FORM_DEFINITION,
-      title: activeVersion.formTitle,
-    };
-  }, [activeVersion]);
+    return definitionByVersionId.get(activeVersion.versionId) ?? null;
+  }, [activeVersion, definitionByVersionId]);
 
   const versionLabelById = useMemo(() => {
     const map = new Map<string, string>();
@@ -304,6 +406,11 @@ export default function Workspace({ email }: { email: string }) {
     }
     return map;
   }, [allVersions]);
+
+  const filteredEntries = useMemo(() => {
+    if (entryFilter === "all") return entries;
+    return entries.filter((entry) => entry.status === entryFilter);
+  }, [entries, entryFilter]);
 
   async function run(
     work: () => Promise<void>,
@@ -458,6 +565,8 @@ export default function Workspace({ email }: { email: string }) {
       language: result.language ?? null,
       duration: typeof result.duration === "number" ? result.duration : null,
     });
+    setExtractTranscriptInput(result.transcript);
+    setExtractionFeedback(null);
   }
 
   function uploadAndTranscribeRecording(shouldTranscribe: boolean) {
@@ -481,6 +590,52 @@ export default function Workspace({ email }: { email: string }) {
       } else {
         setMessage("Voice note uploaded privately.");
       }
+    });
+  }
+
+  function runGeminiExtraction() {
+    if (!activeVersion || !activeEntryDefinition) {
+      setMessage("Create or select a form version before extracting fields.");
+      return;
+    }
+
+    const cleaned = extractTranscriptInput.trim();
+    if (!cleaned) {
+      setMessage("Transcribe an audio note or paste a transcript first.");
+      return;
+    }
+
+    void run(async () => {
+      const result = await api("/api/extract", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          form_version_id: activeVersion.versionId,
+          transcript: cleaned,
+          reference_date: new Date().toISOString().slice(0, 10),
+        }),
+      });
+
+      const extracted =
+        typeof result.extracted_data === "object" &&
+        result.extracted_data !== null
+          ? (result.extracted_data as Record<string, unknown>)
+          : {};
+
+      setEntryValues(dataToFormState(activeEntryDefinition, extracted));
+      setEntryErrors([]);
+      setExtractionFeedback({
+        model: String(result.model ?? "gemini-2.5-flash"),
+        missingRequired: Array.isArray(result.missing_required)
+          ? (result.missing_required as string[])
+          : [],
+        warnings: Array.isArray(result.warnings)
+          ? (result.warnings as string[])
+          : [],
+      });
+      setMessage(
+        "Fields extracted into the draft form below. Review or edit values, then save as draft.",
+      );
     });
   }
 
@@ -620,56 +775,14 @@ export default function Workspace({ email }: { email: string }) {
       return;
     }
 
-    const payloadData: Record<string, unknown> = {};
-    const clientIssues: ValidationIssue[] = [];
+    const { payload, issues } = formStateToPayload(
+      activeEntryDefinition,
+      entryValues,
+    );
 
-    for (const field of activeEntryDefinition.fields) {
-      const raw = entryValues[field.name];
-
-      if (field.type === "boolean") {
-        payloadData[field.name] = Boolean(raw);
-        continue;
-      }
-
-      const strVal = typeof raw === "string" ? raw.trim() : "";
-      if (strVal === "") {
-        if (field.required) {
-          clientIssues.push({
-            field: field.name,
-            message: `${field.label} is required.`,
-          });
-        }
-        continue;
-      }
-
-      if (field.type === "integer") {
-        const parsed = Number(strVal);
-        if (!Number.isInteger(parsed)) {
-          clientIssues.push({
-            field: field.name,
-            message: `${field.label} must be a whole number.`,
-          });
-          continue;
-        }
-        payloadData[field.name] = parsed;
-      } else if (field.type === "number") {
-        const parsed = Number(strVal);
-        if (!Number.isFinite(parsed)) {
-          clientIssues.push({
-            field: field.name,
-            message: `${field.label} must be a valid number.`,
-          });
-          continue;
-        }
-        payloadData[field.name] = parsed;
-      } else {
-        payloadData[field.name] = strVal;
-      }
-    }
-
-    if (clientIssues.length > 0) {
-      setEntryErrors(clientIssues);
-      setMessage(clientIssues[0].message);
+    if (issues.length > 0) {
+      setEntryErrors(issues);
+      setMessage(issues[0].message);
       return;
     }
 
@@ -679,14 +792,61 @@ export default function Workspace({ email }: { email: string }) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           form_version_id: activeVersion.versionId,
-          data: payloadData,
+          data: payload,
         }),
       });
       setEntryValues({});
       setEntryErrors([]);
+      setExtractionFeedback(null);
       await reload();
-      setMessage("Draft saved. It is not a confirmed entry.");
+      setMessage(
+        "Draft saved. Review and click Confirm entry below when verified.",
+      );
     }, setEntryErrors);
+  }
+
+  function startReviewingDraft(entry: EntryRow) {
+    const definition = entry.form_version_id
+      ? definitionByVersionId.get(entry.form_version_id)
+      : undefined;
+
+    setReviewingEntryId(entry.id);
+    setReviewErrors([]);
+    if (definition) {
+      setReviewValues(dataToFormState(definition, entry.data));
+    } else {
+      setReviewValues({});
+    }
+  }
+
+  function submitDraftConfirmation(entry: EntryRow) {
+    const definition = entry.form_version_id
+      ? definitionByVersionId.get(entry.form_version_id)
+      : undefined;
+
+    let revisedPayload: Record<string, unknown> = entry.data;
+    if (definition) {
+      const { payload, issues } = formStateToPayload(definition, reviewValues);
+      if (issues.length > 0) {
+        setReviewErrors(issues);
+        setMessage(issues[0].message);
+        return;
+      }
+      revisedPayload = payload;
+    }
+
+    void run(async () => {
+      await api(`/api/entries/${entry.id}/confirm`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ data: revisedPayload }),
+      });
+      setReviewingEntryId(null);
+      setReviewValues({});
+      setReviewErrors([]);
+      await reload();
+      setMessage("Entry confirmed and locked.");
+    }, setReviewErrors);
   }
 
   function upload(event: FormEvent<HTMLFormElement>) {
@@ -698,6 +858,119 @@ export default function Workspace({ email }: { email: string }) {
       form.reset();
       await reload();
       setMessage("Audio uploaded privately.");
+    });
+  }
+
+  function renderDynamicFieldInputs(
+    definition: FormDefinition,
+    values: Record<string, string | boolean>,
+    setValues: React.Dispatch<
+      React.SetStateAction<Record<string, string | boolean>>
+    >,
+  ) {
+    return definition.fields.map((field) => {
+      const currentValue = values[field.name];
+
+      if (field.type === "boolean") {
+        return (
+          <label
+            key={field.name}
+            className="flex items-center gap-2 text-sm font-medium"
+          >
+            <input
+              type="checkbox"
+              checked={Boolean(currentValue)}
+              onChange={(e) =>
+                setValues((prev) => ({
+                  ...prev,
+                  [field.name]: e.target.checked,
+                }))
+              }
+            />
+            <span>
+              {field.label}
+              {field.required ? " *" : ""}
+            </span>
+          </label>
+        );
+      }
+
+      if (field.type === "enum") {
+        return (
+          <label
+            key={field.name}
+            className="block space-y-1 text-sm font-medium"
+          >
+            <span>
+              {field.label}
+              {field.required ? " *" : ""}
+            </span>
+            <select
+              className={input}
+              value={typeof currentValue === "string" ? currentValue : ""}
+              onChange={(e) =>
+                setValues((prev) => ({
+                  ...prev,
+                  [field.name]: e.target.value,
+                }))
+              }
+              required={field.required}
+            >
+              <option value="">Select {field.label}</option>
+              {(field.options ?? []).map((opt) => (
+                <option key={opt} value={opt}>
+                  {opt}
+                </option>
+              ))}
+            </select>
+          </label>
+        );
+      }
+
+      const inputType =
+        field.type === "integer" || field.type === "number"
+          ? "number"
+          : field.type === "date"
+            ? "date"
+            : "text";
+
+      const step =
+        field.type === "integer"
+          ? "1"
+          : field.type === "number"
+            ? "any"
+            : undefined;
+
+      const placeholder =
+        field.type === "location"
+          ? "e.g. মিরপুর ১০, ঢাকা / Mirpur 10, Dhaka"
+          : undefined;
+
+      return (
+        <label
+          key={field.name}
+          className="block space-y-1 text-sm font-medium"
+        >
+          <span>
+            {field.label}
+            {field.required ? " *" : ""}
+          </span>
+          <input
+            className={input}
+            type={inputType}
+            step={step}
+            placeholder={placeholder}
+            value={typeof currentValue === "string" ? currentValue : ""}
+            onChange={(e) =>
+              setValues((prev) => ({
+                ...prev,
+                [field.name]: e.target.value,
+              }))
+            }
+            required={field.required}
+          />
+        </label>
+      );
     });
   }
 
@@ -823,7 +1096,9 @@ export default function Workspace({ email }: { email: string }) {
 
         <form className="space-y-3 border-t border-slate-200 pt-3" onSubmit={upload}>
           <label className="block space-y-1 text-sm font-medium">
-            <span>Or upload an existing audio file (WAV, MP3, OGG, WebM up to 2 MiB)</span>
+            <span>
+              Or upload an existing audio file (WAV, MP3, OGG, WebM up to 2 MiB)
+            </span>
             <input
               className={input}
               type="file"
@@ -936,6 +1211,283 @@ export default function Workspace({ email }: { email: string }) {
             </p>
           </div>
         )}
+      </section>
+
+      <section className="space-y-4 rounded border border-slate-300 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-xl font-semibold">
+            AI field extraction, human review &amp; confirmation
+          </h2>
+          <span className="rounded bg-slate-200 px-2.5 py-0.5 text-xs font-medium text-slate-800">
+            Gemini Flash
+          </span>
+        </div>
+
+        <p className="text-sm text-slate-700">
+          Extract structured fields from your transcript into the selected form
+          version, review or fix values, save as a draft, and explicitly confirm.
+        </p>
+
+        <div className="space-y-3 rounded border border-slate-200 bg-slate-50 p-3">
+          <label className="block space-y-1 text-sm font-medium">
+            <span>Transcript to extract (Bangla, English, or Banglish)</span>
+            <textarea
+              className={input}
+              rows={3}
+              value={extractTranscriptInput}
+              onChange={(e) => setExtractTranscriptInput(e.target.value)}
+              placeholder="e.g. রহিম স্টোরকে ৫ বস্তা মিনিকেট চাল ৩৪৫০ টাকায় বিক্রি করেছি, paid"
+              disabled={busy || recording}
+            />
+          </label>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              className={button}
+              disabled={
+                busy ||
+                recording ||
+                !activeVersion ||
+                extractTranscriptInput.trim().length === 0
+              }
+              onClick={runGeminiExtraction}
+            >
+              Extract fields with Gemini
+            </button>
+            {activeVersion && (
+              <span className="text-xs text-slate-600">
+                Target: {activeVersion.formTitle} (v{activeVersion.version})
+              </span>
+            )}
+          </div>
+
+          {extractionFeedback && (
+            <div className="space-y-1.5 rounded border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-950">
+              <p className="font-semibold">
+                Extracted with {extractionFeedback.model} — verify all values
+                before saving.
+              </p>
+              {extractionFeedback.missingRequired.length > 0 && (
+                <p>
+                  Missing required fields (fill manually below):{" "}
+                  <span className="font-mono">
+                    {extractionFeedback.missingRequired.join(", ")}
+                  </span>
+                </p>
+              )}
+              {extractionFeedback.warnings.length > 0 && (
+                <ul className="list-disc pl-5">
+                  {extractionFeedback.warnings.map((w, i) => (
+                    <li key={i}>{w}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+        </div>
+
+        {entryErrors.length > 0 && (
+          <ul
+            role="alert"
+            className="list-disc space-y-1 rounded border border-red-300 bg-red-50 p-3 pl-7 text-sm text-red-900"
+          >
+            {entryErrors.map((err, idx) => (
+              <li key={`${err.field}-${idx}`}>{err.message}</li>
+            ))}
+          </ul>
+        )}
+
+        <form className="space-y-3" onSubmit={saveDraft}>
+          <label className="block space-y-1 text-sm font-medium">
+            <span>Form &amp; version</span>
+            <select
+              name="version"
+              className={input}
+              value={activeVersion?.versionId ?? ""}
+              onChange={(e) => {
+                setSelectedVersionId(e.target.value);
+                setEntryValues({});
+                setEntryErrors([]);
+                setExtractionFeedback(null);
+              }}
+              required
+            >
+              {allVersions.length === 0 ? (
+                <option value="">Create a form first</option>
+              ) : (
+                allVersions.map((v) => (
+                  <option key={v.versionId} value={v.versionId}>
+                    {v.formTitle} (v{v.version})
+                  </option>
+                ))
+              )}
+            </select>
+          </label>
+
+          {activeEntryDefinition &&
+            renderDynamicFieldInputs(
+              activeEntryDefinition,
+              entryValues,
+              setEntryValues,
+            )}
+
+          <button className={button} disabled={busy || !activeVersion}>
+            Save draft
+          </button>
+        </form>
+
+        <div className="space-y-3 border-t border-slate-200 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-base font-semibold">
+              Entries ({filteredEntries.length})
+            </h3>
+            <div className="flex gap-1.5 text-xs">
+              {(["all", "draft", "confirmed"] as const).map((tab) => (
+                <button
+                  key={tab}
+                  type="button"
+                  className={
+                    entryFilter === tab
+                      ? "rounded bg-slate-900 px-2.5 py-1 font-medium text-white"
+                      : secondaryButton
+                  }
+                  onClick={() => setEntryFilter(tab)}
+                >
+                  {tab === "all"
+                    ? "All"
+                    : tab === "draft"
+                      ? "Drafts"
+                      : "Confirmed"}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {filteredEntries.length === 0 ? (
+            <p className="text-sm text-slate-600">No entries in this view.</p>
+          ) : (
+            <ul className="space-y-3">
+              {filteredEntries.map((e) => {
+                const isConfirmed = e.status === "confirmed";
+                const isReviewing = reviewingEntryId === e.id;
+                const entryDefinition = e.form_version_id
+                  ? definitionByVersionId.get(e.form_version_id)
+                  : undefined;
+
+                return (
+                  <li
+                    className={`space-y-2.5 rounded border p-3 ${
+                      isConfirmed
+                        ? "border-emerald-300 bg-emerald-50/40"
+                        : "border-amber-300 bg-amber-50/30"
+                    }`}
+                    key={e.id}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          className={`rounded px-2 py-0.5 font-semibold uppercase ${
+                            isConfirmed
+                              ? "bg-emerald-100 text-emerald-900"
+                              : "bg-amber-100 text-amber-900"
+                          }`}
+                        >
+                          {e.status}
+                        </span>
+                        {e.form_version_id &&
+                          versionLabelById.get(e.form_version_id) && (
+                            <span className="text-slate-700">
+                              {versionLabelById.get(e.form_version_id)}
+                            </span>
+                          )}
+                        {isConfirmed && e.confirmed_at && (
+                          <span className="text-slate-600">
+                            Confirmed:{" "}
+                            {new Date(e.confirmed_at).toLocaleString()}
+                          </span>
+                        )}
+                      </div>
+
+                      {!isConfirmed && !isReviewing && (
+                        <button
+                          type="button"
+                          className={confirmButton}
+                          disabled={busy}
+                          onClick={() => startReviewingDraft(e)}
+                        >
+                          Review &amp; confirm
+                        </button>
+                      )}
+                    </div>
+
+                    {!isReviewing ? (
+                      <pre className="overflow-auto rounded bg-white p-2.5 text-sm">
+                        {JSON.stringify(e.data, null, 2)}
+                      </pre>
+                    ) : (
+                      <div className="space-y-3 rounded border border-slate-300 bg-white p-3">
+                        <p className="text-xs font-medium text-slate-700">
+                          Edit any field below if needed. Any changes will be
+                          logged in revision history upon confirmation.
+                        </p>
+
+                        {reviewErrors.length > 0 && (
+                          <ul
+                            role="alert"
+                            className="list-disc space-y-1 rounded border border-red-300 bg-red-50 p-2.5 pl-6 text-xs text-red-900"
+                          >
+                            {reviewErrors.map((err, idx) => (
+                              <li key={`${err.field}-${idx}`}>
+                                {err.message}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+
+                        {entryDefinition ? (
+                          <div className="space-y-2.5">
+                            {renderDynamicFieldInputs(
+                              entryDefinition,
+                              reviewValues,
+                              setReviewValues,
+                            )}
+                          </div>
+                        ) : (
+                          <pre className="overflow-auto text-sm">
+                            {JSON.stringify(e.data, null, 2)}
+                          </pre>
+                        )}
+
+                        <div className="flex flex-wrap gap-2">
+                          <button
+                            type="button"
+                            className={confirmButton}
+                            disabled={busy}
+                            onClick={() => submitDraftConfirmation(e)}
+                          >
+                            Confirm &amp; lock entry
+                          </button>
+                          <button
+                            type="button"
+                            className={secondaryButton}
+                            disabled={busy}
+                            onClick={() => {
+                              setReviewingEntryId(null);
+                              setReviewErrors([]);
+                            }}
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </div>
       </section>
 
       <section className="space-y-4 rounded border border-slate-300 p-4">
@@ -1161,7 +1713,10 @@ export default function Workspace({ email }: { email: string }) {
                       {latest && (
                         <span className="rounded bg-slate-200 px-2 py-0.5 text-xs">
                           latest: v{latest.version} ({f.form_versions.length}{" "}
-                          {f.form_versions.length === 1 ? "version" : "versions"})
+                          {f.form_versions.length === 1
+                            ? "version"
+                            : "versions"}
+                          )
                         </span>
                       )}
                     </div>
@@ -1179,178 +1734,6 @@ export default function Workspace({ email }: { email: string }) {
             </ul>
           </div>
         )}
-      </section>
-
-      <section className="space-y-3 rounded border border-slate-300 p-4">
-        <h2 className="text-xl font-semibold">Save a draft entry</h2>
-        <p className="text-sm text-slate-700">
-          Generated from the selected form&apos;s JSON Schema. Entries stay as
-          unconfirmed drafts until explicit confirmation is added.
-        </p>
-
-        {entryErrors.length > 0 && (
-          <ul
-            role="alert"
-            className="list-disc space-y-1 rounded border border-red-300 bg-red-50 p-3 pl-7 text-sm text-red-900"
-          >
-            {entryErrors.map((err, idx) => (
-              <li key={`${err.field}-${idx}`}>{err.message}</li>
-            ))}
-          </ul>
-        )}
-
-        <form className="space-y-3" onSubmit={saveDraft}>
-          <label className="block space-y-1 text-sm font-medium">
-            <span>Form &amp; version</span>
-            <select
-              name="version"
-              className={input}
-              value={activeVersion?.versionId ?? ""}
-              onChange={(e) => {
-                setSelectedVersionId(e.target.value);
-                setEntryValues({});
-                setEntryErrors([]);
-              }}
-              required
-            >
-              {allVersions.length === 0 ? (
-                <option value="">Create a form first</option>
-              ) : (
-                allVersions.map((v) => (
-                  <option key={v.versionId} value={v.versionId}>
-                    {v.formTitle} (v{v.version})
-                  </option>
-                ))
-              )}
-            </select>
-          </label>
-
-          {activeEntryDefinition &&
-            activeEntryDefinition.fields.map((field) => {
-              const currentValue = entryValues[field.name];
-
-              if (field.type === "boolean") {
-                return (
-                  <label
-                    key={field.name}
-                    className="flex items-center gap-2 text-sm font-medium"
-                  >
-                    <input
-                      type="checkbox"
-                      checked={Boolean(currentValue)}
-                      onChange={(e) =>
-                        setEntryValues((prev) => ({
-                          ...prev,
-                          [field.name]: e.target.checked,
-                        }))
-                      }
-                    />
-                    <span>
-                      {field.label}
-                      {field.required ? " *" : ""}
-                    </span>
-                  </label>
-                );
-              }
-
-              if (field.type === "enum") {
-                return (
-                  <label
-                    key={field.name}
-                    className="block space-y-1 text-sm font-medium"
-                  >
-                    <span>
-                      {field.label}
-                      {field.required ? " *" : ""}
-                    </span>
-                    <select
-                      className={input}
-                      value={typeof currentValue === "string" ? currentValue : ""}
-                      onChange={(e) =>
-                        setEntryValues((prev) => ({
-                          ...prev,
-                          [field.name]: e.target.value,
-                        }))
-                      }
-                      required={field.required}
-                    >
-                      <option value="">Select {field.label}</option>
-                      {(field.options ?? []).map((opt) => (
-                        <option key={opt} value={opt}>
-                          {opt}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                );
-              }
-
-              const inputType =
-                field.type === "integer" || field.type === "number"
-                  ? "number"
-                  : field.type === "date"
-                    ? "date"
-                    : "text";
-
-              const step =
-                field.type === "integer"
-                  ? "1"
-                  : field.type === "number"
-                    ? "any"
-                    : undefined;
-
-              const placeholder =
-                field.type === "location"
-                  ? "e.g. মিরপুর ১০, ঢাকা / Mirpur 10, Dhaka"
-                  : undefined;
-
-              return (
-                <label
-                  key={field.name}
-                  className="block space-y-1 text-sm font-medium"
-                >
-                  <span>
-                    {field.label}
-                    {field.required ? " *" : ""}
-                  </span>
-                  <input
-                    className={input}
-                    type={inputType}
-                    step={step}
-                    placeholder={placeholder}
-                    value={typeof currentValue === "string" ? currentValue : ""}
-                    onChange={(e) =>
-                      setEntryValues((prev) => ({
-                        ...prev,
-                        [field.name]: e.target.value,
-                      }))
-                    }
-                    required={field.required}
-                  />
-                </label>
-              );
-            })}
-
-          <button className={button} disabled={busy || !activeVersion}>
-            Save draft
-          </button>
-        </form>
-
-        <ul className="space-y-2">
-          {entries.map((e) => (
-            <li className="rounded border p-3" key={e.id}>
-              <div className="mb-1 flex items-center justify-between text-xs text-slate-600">
-                <strong className="uppercase text-slate-900">{e.status}</strong>
-                {e.form_version_id && versionLabelById.get(e.form_version_id) && (
-                  <span>{versionLabelById.get(e.form_version_id)}</span>
-                )}
-              </div>
-              <pre className="overflow-auto text-sm">
-                {JSON.stringify(e.data, null, 2)}
-              </pre>
-            </li>
-          ))}
-        </ul>
       </section>
     </main>
   );
