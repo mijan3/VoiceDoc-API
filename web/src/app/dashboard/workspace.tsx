@@ -3,6 +3,11 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useRouter } from "next/navigation";
 import {
+  confirmedEntriesToCsv,
+  type ConfirmedSearchSummary,
+  type EnrichedConfirmedEntry,
+} from "@/lib/entry-search";
+import {
   FIELD_TYPES,
   FIXED_SALES_FORM_DEFINITION,
   MAX_FORM_TITLE_LENGTH,
@@ -58,6 +63,13 @@ type ExtractionFeedbackState = {
   model: string;
   missingRequired: string[];
   warnings: string[];
+};
+
+type SearchFiltersState = {
+  q: string;
+  formId: string;
+  from: string;
+  to: string;
 };
 
 type BuilderField = {
@@ -119,6 +131,32 @@ const secondaryButton =
 const dangerButton =
   "rounded border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-800 disabled:opacity-50";
 const input = "w-full rounded border border-slate-400 p-2 text-sm";
+
+function buildSearchUrl(filters: SearchFiltersState): string {
+  const params = new URLSearchParams();
+  if (filters.q.trim()) params.set("q", filters.q.trim());
+  if (filters.formId) params.set("form_id", filters.formId);
+  if (filters.from) params.set("from", filters.from);
+  if (filters.to) params.set("to", filters.to);
+  const qs = params.toString();
+  return qs ? `/api/entries/search?${qs}` : "/api/entries/search";
+}
+
+function triggerFileDownload(
+  content: string,
+  filename: string,
+  mimeType: string,
+) {
+  const blob = new Blob([content], { type: mimeType });
+  const blobUrl = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = blobUrl;
+  anchor.download = filename;
+  document.body.appendChild(anchor);
+  anchor.click();
+  document.body.removeChild(anchor);
+  URL.revokeObjectURL(blobUrl);
+}
 
 function makeEmptyBuilderField(index: number): BuilderField {
   return {
@@ -312,25 +350,80 @@ export default function Workspace({ email }: { email: string }) {
   >({});
   const [reviewErrors, setReviewErrors] = useState<ValidationIssue[]>([]);
 
-  async function reload() {
-    const [f, e, a] = await Promise.all([
+  // Confirmed entries search & export state
+  const [searchFilters, setSearchFilters] = useState<SearchFiltersState>({
+    q: "",
+    formId: "",
+    from: "",
+    to: "",
+  });
+  const [searchResults, setSearchResults] = useState<EnrichedConfirmedEntry[]>(
+    [],
+  );
+  const [searchTotal, setSearchTotal] = useState(0);
+  const [searchSummary, setSearchSummary] = useState<ConfirmedSearchSummary>({
+    total_matched: 0,
+    by_form: [],
+  });
+
+  async function refreshConfirmedSearch(filters: SearchFiltersState) {
+    const s = await api(buildSearchUrl(filters));
+    setSearchResults(
+      Array.isArray(s.entries) ? (s.entries as EnrichedConfirmedEntry[]) : [],
+    );
+    setSearchTotal(typeof s.total === "number" ? s.total : 0);
+    setSearchSummary(
+      s.summary && typeof s.summary === "object"
+        ? (s.summary as ConfirmedSearchSummary)
+        : { total_matched: 0, by_form: [] },
+    );
+  }
+
+  async function reload(activeSearchFilters: SearchFiltersState = searchFilters) {
+    const [f, e, a, s] = await Promise.all([
       api("/api/forms"),
       api("/api/entries"),
       api("/api/audio"),
+      api(buildSearchUrl(activeSearchFilters)),
     ]);
     setForms(f.forms);
     setEntries(e.entries);
     setFiles(a.files);
+    setSearchResults(
+      Array.isArray(s.entries) ? (s.entries as EnrichedConfirmedEntry[]) : [],
+    );
+    setSearchTotal(typeof s.total === "number" ? s.total : 0);
+    setSearchSummary(
+      s.summary && typeof s.summary === "object"
+        ? (s.summary as ConfirmedSearchSummary)
+        : { total_matched: 0, by_form: [] },
+    );
   }
 
   useEffect(() => {
     let active = true;
-    Promise.all([api("/api/forms"), api("/api/entries"), api("/api/audio")])
-      .then(([f, e, a]) => {
+    Promise.all([
+      api("/api/forms"),
+      api("/api/entries"),
+      api("/api/audio"),
+      api("/api/entries/search"),
+    ])
+      .then(([f, e, a, s]) => {
         if (active) {
           setForms(f.forms);
           setEntries(e.entries);
           setFiles(a.files);
+          setSearchResults(
+            Array.isArray(s.entries)
+              ? (s.entries as EnrichedConfirmedEntry[])
+              : [],
+          );
+          setSearchTotal(typeof s.total === "number" ? s.total : 0);
+          setSearchSummary(
+            s.summary && typeof s.summary === "object"
+              ? (s.summary as ConfirmedSearchSummary)
+              : { total_matched: 0, by_form: [] },
+          );
         }
       })
       .catch((error) => {
@@ -637,6 +730,55 @@ export default function Workspace({ email }: { email: string }) {
         "Fields extracted into the draft form below. Review or edit values, then save as draft.",
       );
     });
+  }
+
+  function submitConfirmedSearch(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void run(async () => {
+      await refreshConfirmedSearch(searchFilters);
+    });
+  }
+
+  function resetConfirmedSearch() {
+    const emptyFilters: SearchFiltersState = {
+      q: "",
+      formId: "",
+      from: "",
+      to: "",
+    };
+    setSearchFilters(emptyFilters);
+    void run(async () => {
+      await refreshConfirmedSearch(emptyFilters);
+    });
+  }
+
+  function exportConfirmedCsv() {
+    if (searchResults.length === 0) {
+      setMessage("No confirmed entries to export.");
+      return;
+    }
+    const csv = confirmedEntriesToCsv(searchResults);
+    const stamp = new Date().toISOString().slice(0, 10);
+    triggerFileDownload(
+      csv,
+      `voicedoc-confirmed-${stamp}.csv`,
+      "text/csv;charset=utf-8",
+    );
+    setMessage(`Exported ${searchResults.length} confirmed entries to CSV.`);
+  }
+
+  function exportConfirmedJson() {
+    if (searchResults.length === 0) {
+      setMessage("No confirmed entries to export.");
+      return;
+    }
+    const stamp = new Date().toISOString().slice(0, 10);
+    triggerFileDownload(
+      JSON.stringify(searchResults, null, 2),
+      `voicedoc-confirmed-${stamp}.json`,
+      "application/json;charset=utf-8",
+    );
+    setMessage(`Exported ${searchResults.length} confirmed entries to JSON.`);
   }
 
   function resetBuilderToCreate() {
@@ -1488,6 +1630,169 @@ export default function Workspace({ email }: { email: string }) {
             </ul>
           )}
         </div>
+      </section>
+
+      <section className="space-y-4 rounded border border-slate-300 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-xl font-semibold">
+            Confirmed records search &amp; export
+          </h2>
+          <span className="rounded bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-900">
+            Confirmed entries only
+          </span>
+        </div>
+
+        <p className="text-sm text-slate-700">
+          Search across your confirmed entries by Bangla or English keywords,
+          form, and confirmation date. Unconfirmed drafts are strictly excluded.
+        </p>
+
+        <form className="space-y-3" onSubmit={submitConfirmedSearch}>
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="block space-y-1 text-sm font-medium">
+              <span>Keyword (Bangla / English / value)</span>
+              <input
+                className={input}
+                type="text"
+                maxLength={120}
+                placeholder="e.g. রহিম / Mirpur / Paid / 3450"
+                value={searchFilters.q}
+                onChange={(e) =>
+                  setSearchFilters((prev) => ({ ...prev, q: e.target.value }))
+                }
+              />
+            </label>
+
+            <label className="block space-y-1 text-sm font-medium">
+              <span>Filter by form</span>
+              <select
+                className={input}
+                value={searchFilters.formId}
+                onChange={(e) =>
+                  setSearchFilters((prev) => ({
+                    ...prev,
+                    formId: e.target.value,
+                  }))
+                }
+              >
+                <option value="">All forms</option>
+                {forms.map((f) => (
+                  <option key={f.id} value={f.id}>
+                    {f.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="block space-y-1 text-sm font-medium">
+              <span>Confirmed from</span>
+              <input
+                className={input}
+                type="date"
+                value={searchFilters.from}
+                onChange={(e) =>
+                  setSearchFilters((prev) => ({
+                    ...prev,
+                    from: e.target.value,
+                  }))
+                }
+              />
+            </label>
+
+            <label className="block space-y-1 text-sm font-medium">
+              <span>Confirmed to</span>
+              <input
+                className={input}
+                type="date"
+                value={searchFilters.to}
+                onChange={(e) =>
+                  setSearchFilters((prev) => ({ ...prev, to: e.target.value }))
+                }
+              />
+            </label>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button className={button} disabled={busy}>
+              Search confirmed
+            </button>
+            <button
+              type="button"
+              className={secondaryButton}
+              disabled={busy}
+              onClick={resetConfirmedSearch}
+            >
+              Reset filters
+            </button>
+            <button
+              type="button"
+              className={secondaryButton}
+              disabled={busy || searchResults.length === 0}
+              onClick={exportConfirmedCsv}
+            >
+              Export CSV
+            </button>
+            <button
+              type="button"
+              className={secondaryButton}
+              disabled={busy || searchResults.length === 0}
+              onClick={exportConfirmedJson}
+            >
+              Export JSON
+            </button>
+          </div>
+        </form>
+
+        <div className="flex flex-wrap items-center gap-2 rounded bg-slate-50 p-2.5 text-xs text-slate-700">
+          <span className="font-semibold text-slate-900">
+            Matched confirmed entries: {searchTotal}
+          </span>
+          {searchSummary.by_form.map((item) => (
+            <span
+              key={item.form_title}
+              className="rounded border border-slate-300 bg-white px-2 py-0.5"
+            >
+              {item.form_title}: {item.count}
+            </span>
+          ))}
+        </div>
+
+        {searchResults.length === 0 ? (
+          <p className="text-sm text-slate-600">
+            No confirmed entries match your current filter.
+          </p>
+        ) : (
+          <ul className="space-y-2.5">
+            {searchResults.map((item) => (
+              <li
+                key={item.id}
+                className="space-y-2 rounded border border-emerald-300 bg-emerald-50/30 p-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded bg-emerald-100 px-2 py-0.5 font-semibold uppercase text-emerald-900">
+                      confirmed
+                    </span>
+                    <span className="font-medium text-slate-900">
+                      {item.form_title}
+                      {item.version !== null ? ` (v${item.version})` : ""}
+                    </span>
+                  </div>
+                  {item.confirmed_at && (
+                    <span className="text-slate-600">
+                      Confirmed: {new Date(item.confirmed_at).toLocaleString()}
+                    </span>
+                  )}
+                </div>
+                <pre className="overflow-auto rounded bg-white p-2.5 text-sm">
+                  {JSON.stringify(item.data, null, 2)}
+                </pre>
+              </li>
+            ))}
+          </ul>
+        )}
       </section>
 
       <section className="space-y-4 rounded border border-slate-300 p-4">
