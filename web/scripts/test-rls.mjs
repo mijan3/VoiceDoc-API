@@ -53,6 +53,50 @@ try {
   check("Direct confirmed insertion is blocked", Boolean(premature.error));
   const versionChange = await a.from("form_versions").update({ schema_json: {} }).eq("id", vid);
   check("Existing form version is immutable", Boolean(versionChange.error));
+
+  // Custom dynamic form + append-only versioning RLS checks (Week 3 migration)
+  const customV1Schema = {
+    type: "object",
+    title: "Custom Delivery",
+    properties: { area: { type: "string", title: "Area", "x-field-type": "location" } },
+    required: ["area"],
+    additionalProperties: false,
+    "x-field-order": ["area"],
+  };
+  const customCreate = await a.rpc("create_custom_form", {
+    p_title: `RLS custom A ${Date.now()}`,
+    p_schema_json: customV1Schema,
+  }).single();
+  assert.ifError(customCreate.error);
+  const customFormId = customCreate.data.form_id;
+  ownedForms.push([a, customFormId]);
+  check("A creates custom form v1", customCreate.data.version === 1 && Boolean(customCreate.data.form_version_id));
+
+  const customV2Schema = {
+    ...customV1Schema,
+    properties: {
+      ...customV1Schema.properties,
+      delivered: { type: "boolean", title: "Delivered", "x-field-type": "boolean" },
+    },
+    "x-field-order": ["area", "delivered"],
+  };
+  const customV2 = await a.rpc("create_form_version", {
+    p_form_id: customFormId,
+    p_title: `RLS custom A v2 ${Date.now()}`,
+    p_schema_json: customV2Schema,
+  }).single();
+  check("A appends custom form version v2", !customV2.error && customV2.data?.version === 2);
+
+  const bAppendAttempt = await b.rpc("create_form_version", {
+    p_form_id: customFormId,
+    p_title: "Hijack attempt",
+    p_schema_json: customV2Schema,
+  }).single();
+  check("B cannot append a version to A custom form", Boolean(bAppendAttempt.error));
+
+  const aVersionsList = await a.from("form_versions").select("version").eq("form_id", customFormId);
+  check("A retains both v1 and v2 append-only versions", !aVersionsList.error && aVersionsList.data.length === 2);
+
   const bytes = new Uint8Array(44); bytes.set(new TextEncoder().encode("RIFF")); bytes.set(new TextEncoder().encode("WAVE"), 8);
   path = `${aid}/${randomUUID()}.wav`;
   const uploaded = await a.storage.from("voice-notes").upload(path, bytes, { contentType: "audio/wav" });
