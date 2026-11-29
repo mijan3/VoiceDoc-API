@@ -27,22 +27,24 @@ export interface FormDefinition {
 }
 
 export interface JsonSchemaProperty {
-  type: "string" | "integer" | "number" | "boolean";
-  title: string;
+  type?: "string" | "integer" | "number" | "boolean";
+  title?: string;
   description?: string;
   enum?: string[];
   format?: "date";
-  "x-field-type": FormFieldType;
+  minimum?: number;
+  maximum?: number;
+  "x-field-type"?: FormFieldType;
 }
 
 export interface FormJsonSchema {
-  $schema: "https://json-schema.org/draft/2020-12/schema";
+  $schema?: string;
   type: "object";
-  title: string;
+  title?: string;
   properties: Record<string, JsonSchemaProperty>;
-  required: string[];
-  additionalProperties: false;
-  "x-field-order": string[];
+  required?: string[];
+  additionalProperties?: boolean;
+  "x-field-order"?: string[];
 }
 
 export interface ValidationIssue {
@@ -53,6 +55,8 @@ export interface ValidationIssue {
 export type ValidationResult<T> =
   | { success: true; data: T }
   | { success: false; errors: ValidationIssue[] };
+
+export const MAX_FORM_TITLE_LENGTH = 80;
 
 const FIELD_NAME_REGEX = /^[a-z][a-z0-9_]{0,63}$/;
 const ISO_DATE_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -88,8 +92,8 @@ export const FIXED_SALES_FORM_DEFINITION: FormDefinition = {
       name: "payment_status",
       label: "Payment Status",
       type: "enum",
-      required: true,
-      options: ["paid", "due", "partial"],
+      required: false,
+      options: ["Paid", "Unpaid", "Unknown"],
     },
   ],
 };
@@ -137,6 +141,30 @@ export function isValidIsoDate(value: string): boolean {
     parsed.getUTCMonth() === month - 1 &&
     parsed.getUTCDate() === day
   );
+}
+
+/**
+ * Runtime type guard for `form_versions.schema_json` loaded from Supabase JSONB.
+ */
+export function isFormJsonSchema(value: unknown): value is FormJsonSchema {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    return false;
+  }
+
+  const candidate = value as Record<string, unknown>;
+  if (candidate.type !== "object") {
+    return false;
+  }
+
+  if (
+    typeof candidate.properties !== "object" ||
+    candidate.properties === null ||
+    Array.isArray(candidate.properties)
+  ) {
+    return false;
+  }
+
+  return true;
 }
 
 const formFieldSchema = z
@@ -200,7 +228,10 @@ export const formDefinitionSchema = z
       .string()
       .trim()
       .min(1, "Form title is required.")
-      .max(120, "Form title must be 120 characters or fewer."),
+      .max(
+        MAX_FORM_TITLE_LENGTH,
+        `Form title must be ${MAX_FORM_TITLE_LENGTH} characters or fewer.`,
+      ),
     fields: z
       .array(formFieldSchema)
       .min(1, "At least one field is required.")
@@ -329,11 +360,13 @@ export function buildJsonSchemaFromFormDefinition(
 }
 
 /**
- * Converts a stored `form_versions.schema_json` back into an editable
- * FormDefinition for the UI builder and dynamic entry renderer.
+ * Converts a stored `form_versions.schema_json` (including Week 2 legacy sales
+ * form schemas) into an editable FormDefinition for the UI builder and dynamic
+ * entry form.
  */
 export function parseFormDefinitionFromJsonSchema(
   schema: FormJsonSchema,
+  fallbackTitle = "Untitled Form",
 ): FormDefinition {
   const requiredSet = new Set(schema.required ?? []);
   const orderedKeys =
@@ -349,7 +382,7 @@ export function parseFormDefinitionFromJsonSchema(
 
     const field: FormFieldDefinition = {
       name,
-      label: prop.title || name,
+      label: prop.title || humanizeFieldName(name),
       type: fieldType,
       required: requiredSet.has(name),
     };
@@ -366,15 +399,15 @@ export function parseFormDefinitionFromJsonSchema(
   });
 
   return {
-    title: schema.title,
+    title: schema.title?.trim() || fallbackTitle,
     fields,
   };
 }
 
 /**
  * Validates an entry payload server-side against a stored `FormJsonSchema`.
- * Rejects unknown fields, missing required values, wrong types, invalid dates,
- * and out-of-range enumeration values.
+ * Rejects unknown fields, missing required values, wrong types, range
+ * violations (`minimum`/`maximum`), invalid dates, and invalid enum choices.
  */
 export function validateEntryAgainstSchema(
   schema: FormJsonSchema,
@@ -405,7 +438,7 @@ export function validateEntryAgainstSchema(
     const rawValue = record[name];
     const isRequired = requiredSet.has(name);
     const fieldType = inferFieldType(prop);
-    const label = prop.title || name;
+    const label = prop.title || humanizeFieldName(name);
 
     const isEmpty =
       rawValue === undefined ||
@@ -448,6 +481,20 @@ export function validateEntryAgainstSchema(
           });
           break;
         }
+        if (typeof prop.minimum === "number" && rawValue < prop.minimum) {
+          errors.push({
+            field: name,
+            message: `${label} must be at least ${prop.minimum}.`,
+          });
+          break;
+        }
+        if (typeof prop.maximum === "number" && rawValue > prop.maximum) {
+          errors.push({
+            field: name,
+            message: `${label} must be at most ${prop.maximum}.`,
+          });
+          break;
+        }
         sanitized[name] = rawValue;
         break;
       }
@@ -457,6 +504,20 @@ export function validateEntryAgainstSchema(
           errors.push({
             field: name,
             message: `${label} must be a valid number.`,
+          });
+          break;
+        }
+        if (typeof prop.minimum === "number" && rawValue < prop.minimum) {
+          errors.push({
+            field: name,
+            message: `${label} must be at least ${prop.minimum}.`,
+          });
+          break;
+        }
+        if (typeof prop.maximum === "number" && rawValue > prop.maximum) {
+          errors.push({
+            field: name,
+            message: `${label} must be at most ${prop.maximum}.`,
           });
           break;
         }
@@ -512,7 +573,7 @@ export function validateEntryAgainstSchema(
 
 function mapFieldTypeToJsonType(
   type: FormFieldType,
-): JsonSchemaProperty["type"] {
+): NonNullable<JsonSchemaProperty["type"]> {
   switch (type) {
     case "integer":
       return "integer";
@@ -532,10 +593,18 @@ function inferFieldType(prop: JsonSchemaProperty): FormFieldType {
   if (prop["x-field-type"] && FIELD_TYPES.includes(prop["x-field-type"])) {
     return prop["x-field-type"];
   }
+  if (Array.isArray(prop.enum)) return "enum";
   if (prop.type === "integer") return "integer";
   if (prop.type === "number") return "number";
   if (prop.type === "boolean") return "boolean";
-  if (Array.isArray(prop.enum)) return "enum";
   if (prop.format === "date") return "date";
   return "text";
+}
+
+function humanizeFieldName(name: string): string {
+  return name
+    .split("_")
+    .filter(Boolean)
+    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
+    .join(" ");
 }
