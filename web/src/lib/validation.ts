@@ -67,6 +67,12 @@ export const extractRequestSchema = z
   })
   .strict();
 
+export const telegramFormVersionPayloadSchema = z
+  .object({
+    form_version_id: uuidSchema,
+  })
+  .strict();
+
 export function isSameOrigin(
   origin: string | null,
   allowed: string,
