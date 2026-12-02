@@ -49,6 +49,21 @@ type AudioRow = {
   path: string;
 };
 
+type TelegramLinkRow = {
+  telegram_chat_id: number;
+  telegram_username: string | null;
+  default_form_version_id: string;
+  linked_at: string;
+  updated_at: string;
+};
+
+type TelegramPendingCodeRow = {
+  code: string;
+  form_version_id: string;
+  expires_at: string;
+  created_at?: string;
+};
+
 type TranscriptionLanguageOption = "auto" | "bn" | "en";
 
 type TranscriptState = {
@@ -366,6 +381,14 @@ export default function Workspace({ email }: { email: string }) {
     by_form: [],
   });
 
+  // Telegram Bot API linking state
+  const [telegramLink, setTelegramLink] = useState<TelegramLinkRow | null>(
+    null,
+  );
+  const [telegramPendingCode, setTelegramPendingCode] =
+    useState<TelegramPendingCodeRow | null>(null);
+  const [telegramTargetVersionId, setTelegramTargetVersionId] = useState("");
+
   async function refreshConfirmedSearch(filters: SearchFiltersState) {
     const s = await api(buildSearchUrl(filters));
     setSearchResults(
@@ -380,11 +403,15 @@ export default function Workspace({ email }: { email: string }) {
   }
 
   async function reload(activeSearchFilters: SearchFiltersState = searchFilters) {
-    const [f, e, a, s] = await Promise.all([
+    const [f, e, a, s, t] = await Promise.all([
       api("/api/forms"),
       api("/api/entries"),
       api("/api/audio"),
       api(buildSearchUrl(activeSearchFilters)),
+      api("/api/telegram/link").catch(() => ({
+        link: null,
+        pending_code: null,
+      })),
     ]);
     setForms(f.forms);
     setEntries(e.entries);
@@ -398,6 +425,10 @@ export default function Workspace({ email }: { email: string }) {
         ? (s.summary as ConfirmedSearchSummary)
         : { total_matched: 0, by_form: [] },
     );
+    setTelegramLink((t.link as TelegramLinkRow | null) ?? null);
+    setTelegramPendingCode(
+      (t.pending_code as TelegramPendingCodeRow | null) ?? null,
+    );
   }
 
   useEffect(() => {
@@ -407,8 +438,12 @@ export default function Workspace({ email }: { email: string }) {
       api("/api/entries"),
       api("/api/audio"),
       api("/api/entries/search"),
+      api("/api/telegram/link").catch(() => ({
+        link: null,
+        pending_code: null,
+      })),
     ])
-      .then(([f, e, a, s]) => {
+      .then(([f, e, a, s, t]) => {
         if (active) {
           setForms(f.forms);
           setEntries(e.entries);
@@ -423,6 +458,10 @@ export default function Workspace({ email }: { email: string }) {
             s.summary && typeof s.summary === "object"
               ? (s.summary as ConfirmedSearchSummary)
               : { total_matched: 0, by_form: [] },
+          );
+          setTelegramLink((t.link as TelegramLinkRow | null) ?? null);
+          setTelegramPendingCode(
+            (t.pending_code as TelegramPendingCodeRow | null) ?? null,
           );
         }
       })
@@ -499,6 +538,24 @@ export default function Workspace({ email }: { email: string }) {
     }
     return map;
   }, [allVersions]);
+
+  const effectiveTelegramVersionId = useMemo(() => {
+    if (
+      telegramTargetVersionId &&
+      allVersions.some((v) => v.versionId === telegramTargetVersionId)
+    ) {
+      return telegramTargetVersionId;
+    }
+    if (
+      telegramLink?.default_form_version_id &&
+      allVersions.some(
+        (v) => v.versionId === telegramLink.default_form_version_id,
+      )
+    ) {
+      return telegramLink.default_form_version_id;
+    }
+    return allVersions[0]?.versionId ?? "";
+  }, [telegramTargetVersionId, telegramLink, allVersions]);
 
   const filteredEntries = useMemo(() => {
     if (entryFilter === "all") return entries;
@@ -779,6 +836,66 @@ export default function Workspace({ email }: { email: string }) {
       "application/json;charset=utf-8",
     );
     setMessage(`Exported ${searchResults.length} confirmed entries to JSON.`);
+  }
+
+  function generateTelegramLinkCode() {
+    if (!effectiveTelegramVersionId) {
+      setMessage("Create a form first before generating a Telegram link code.");
+      return;
+    }
+
+    void run(async () => {
+      const result = await api("/api/telegram/link", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          form_version_id: effectiveTelegramVersionId,
+        }),
+      });
+      setTelegramPendingCode(
+        (result.pending_code as TelegramPendingCodeRow | null) ?? null,
+      );
+      setMessage(
+        "Generated 8-character Telegram link code. Send /link CODE to your bot within 15 minutes.",
+      );
+    });
+  }
+
+  function updateTelegramDefaultForm() {
+    if (!effectiveTelegramVersionId) {
+      setMessage("Select a valid form version first.");
+      return;
+    }
+
+    void run(async () => {
+      const result = await api("/api/telegram/link", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          form_version_id: effectiveTelegramVersionId,
+        }),
+      });
+      setTelegramLink((result.link as TelegramLinkRow | null) ?? null);
+      setMessage("Updated active form for Telegram voice notes.");
+    });
+  }
+
+  function unlinkTelegramAccount() {
+    void run(async () => {
+      await api("/api/telegram/link", { method: "DELETE" });
+      setTelegramLink(null);
+      setMessage("Telegram chat unlinked from your VoiceDoc account.");
+    });
+  }
+
+  async function copyTelegramCommand(code: string) {
+    const command = `/link ${code}`;
+    try {
+      await navigator.clipboard.writeText(command);
+      setMessage(`Copied "${command}" to clipboard.`);
+    } catch {
+      setMessage(`Send "${command}" to your Telegram bot.`);
+    }
   }
 
   function resetBuilderToCreate() {
@@ -1792,6 +1909,158 @@ export default function Workspace({ email }: { email: string }) {
               </li>
             ))}
           </ul>
+        )}
+      </section>
+
+      <section className="space-y-4 rounded border border-slate-300 p-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-xl font-semibold">Telegram Bot integration</h2>
+          <span
+            className={`rounded px-2.5 py-0.5 text-xs font-medium ${
+              telegramLink
+                ? "bg-emerald-100 text-emerald-900"
+                : "bg-slate-200 text-slate-800"
+            }`}
+          >
+            {telegramLink ? "Connected" : "Not linked"}
+          </span>
+        </div>
+
+        <p className="text-sm text-slate-700">
+          Link your Telegram chat to send voice messages in Bangla, English, or
+          Banglish. Each Telegram voice note is transcribed, extracted into your
+          chosen form version, and saved strictly as an unconfirmed{" "}
+          <span className="font-mono text-xs">draft</span> for review above.
+        </p>
+
+        {allVersions.length === 0 ? (
+          <p className="text-sm text-slate-600">
+            Create a custom form below first, then generate a Telegram link
+            code.
+          </p>
+        ) : (
+          <div className="space-y-3">
+            <label className="block space-y-1 text-sm font-medium">
+              <span>Active form version for Telegram voice notes</span>
+              <select
+                className={input}
+                value={effectiveTelegramVersionId}
+                disabled={busy}
+                onChange={(e) => setTelegramTargetVersionId(e.target.value)}
+              >
+                {allVersions.map((v) => (
+                  <option key={v.versionId} value={v.versionId}>
+                    {v.formTitle} (v{v.version})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {telegramLink ? (
+              <div className="space-y-3 rounded border border-emerald-300 bg-emerald-50/40 p-3 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <p className="font-medium text-slate-900">
+                      Linked Telegram Chat ID:{" "}
+                      <span className="font-mono">
+                        {telegramLink.telegram_chat_id}
+                      </span>
+                      {telegramLink.telegram_username
+                        ? ` (@${telegramLink.telegram_username})`
+                        : ""}
+                    </p>
+                    <p className="text-xs text-slate-600">
+                      Current bot target:{" "}
+                      {versionLabelById.get(
+                        telegramLink.default_form_version_id,
+                      ) ?? telegramLink.default_form_version_id}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    className={button}
+                    disabled={
+                      busy ||
+                      !effectiveTelegramVersionId ||
+                      effectiveTelegramVersionId ===
+                        telegramLink.default_form_version_id
+                    }
+                    onClick={updateTelegramDefaultForm}
+                  >
+                    Update active bot form
+                  </button>
+                  <button
+                    type="button"
+                    className={secondaryButton}
+                    disabled={busy}
+                    onClick={() => void run(async () => reload())}
+                  >
+                    Refresh status &amp; drafts
+                  </button>
+                  <button
+                    type="button"
+                    className={dangerButton}
+                    disabled={busy}
+                    onClick={unlinkTelegramAccount}
+                  >
+                    Unlink Telegram
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  className={button}
+                  disabled={busy || !effectiveTelegramVersionId}
+                  onClick={generateTelegramLinkCode}
+                >
+                  Generate 8-character link code
+                </button>
+                <button
+                  type="button"
+                  className={secondaryButton}
+                  disabled={busy}
+                  onClick={() => void run(async () => reload())}
+                >
+                  Refresh link status
+                </button>
+              </div>
+            )}
+
+            {telegramPendingCode && (
+              <div className="space-y-2 rounded border border-blue-300 bg-blue-50 p-3 text-sm">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-medium text-blue-950">
+                    Send this command to your Telegram bot:
+                  </span>
+                  <span className="text-xs text-slate-700">
+                    Expires:{" "}
+                    {new Date(
+                      telegramPendingCode.expires_at,
+                    ).toLocaleTimeString()}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-blue-200 bg-white px-3 py-2">
+                  <code className="font-mono text-base font-bold text-slate-950">
+                    /link {telegramPendingCode.code}
+                  </code>
+                  <button
+                    type="button"
+                    className={secondaryButton}
+                    onClick={() =>
+                      void copyTelegramCommand(telegramPendingCode.code)
+                    }
+                  >
+                    Copy command
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
         )}
       </section>
 
