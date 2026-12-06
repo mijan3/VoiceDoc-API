@@ -26,7 +26,7 @@ describe("Transcription helpers", () => {
     expect(normalizeTranscriptionLanguage(undefined)).toBe("auto");
   });
 
-  it("builds Groq multipart FormData with whisper-large-v3-turbo and omits language on auto", () => {
+  it("builds Groq multipart FormData with whisper-large-v3-turbo, bilingual prompt, and omits language on auto", () => {
     const wav = createValidWavBytes();
 
     const autoForm = buildGroqTranscriptionFormData(
@@ -39,23 +39,28 @@ describe("Transcription helpers", () => {
     expect(autoForm.get("language")).toBeNull();
     expect(autoForm.get("file")).toBeInstanceOf(File);
 
+    const defaultPrompt = String(autoForm.get("prompt") ?? "");
+    expect(defaultPrompt).toContain("রহিম স্টোর");
+    expect(defaultPrompt).toContain("Bangladesh");
+
     const bnForm = buildGroqTranscriptionFormData(
       wav,
       { extension: "wav", mime: "audio/wav" },
-      { language: "bn" },
+      { language: "bn", prompt: "Custom domain hint" },
     );
     expect(bnForm.get("language")).toBe("bn");
+    expect(bnForm.get("prompt")).toBe("Custom domain hint");
   });
 
   it("parses Bangla, English, and Banglish transcripts cleanly", () => {
     const parsed = parseGroqTranscriptionResponse({
-      text: "  রহিম স্টোরকে ৫ বস্তা মিনিকেট চাল দেওয়া হয়েছে, ৩৪৫০ টাকা করে, paid।  ",
+      text: "  রহিম স্টোরকে ৫ বস্তা মিনিকেট চাল দেওয়া হয়েছে, ৩৪৫০ টাকা করে, paid।  ",
       language: "bn",
       duration: 4.2,
     });
 
     expect(parsed).toEqual({
-      text: "রহিম স্টোরকে ৫ বস্তা মিনিকেট চাল দেওয়া হয়েছে, ৩৪৫০ টাকা করে, paid।",
+      text: "রহিম স্টোরকে ৫ বস্তা মিনিকেট চাল দেওয়া হয়েছে, ৩৪৫০ টাকা করে, paid।",
       model: GROQ_WHISPER_MODEL,
       language: "bn",
       duration: 4.2,
@@ -133,6 +138,33 @@ describe("transcribeAudioBuffer", () => {
     });
     expect(result.text).toBe("Customer Karim, 3 cartons oil, 1200 taka, due");
     expect(result.model).toBe(GROQ_WHISPER_MODEL);
+  });
+
+  it("respects TRANSCRIPTION_DEFAULT_LANGUAGE when options.language is omitted", async () => {
+    vi.stubEnv("TRANSCRIPTION_DEFAULT_LANGUAGE", "bn");
+    try {
+      const fetchMock = vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            text: "রহিম স্টোর ৩ বস্তা চাল ২৪০০ টাকা",
+            language: "bn",
+            duration: 2.5,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+      );
+
+      await transcribeAudioBuffer(createValidWavBytes(), {
+        apiKey: "gsk_test_key",
+        fetchFn: fetchMock as unknown as typeof fetch,
+      });
+
+      const [, init] = fetchMock.mock.calls[0];
+      const body = (init as RequestInit).body as FormData;
+      expect(body.get("language")).toBe("bn");
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("maps Groq 429 rate-limit and 500 errors safely", async () => {

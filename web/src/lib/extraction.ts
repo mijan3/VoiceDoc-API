@@ -7,22 +7,11 @@ import {
 } from "./form-schema";
 
 export const DEFAULT_GEMINI_FLASH_MODEL = "gemini-2.5-flash";
+export const DEFAULT_GROQ_EXTRACTION_MODEL = "llama-3.3-70b-versatile";
 export const GEMINI_API_BASE_URL =
   "https://generativelanguage.googleapis.com/v1beta/models";
-export const GROQ_API_BASE_URL = "https://api.groq.com/openai/v1";
-
-const PREFERRED_GROQ_MODEL_PATTERNS = [
-  /gpt-oss-120b/i,
-  /llama-4/i,
-  /qwen/i,
-  /70b/i,
-  /32b/i,
-  /gpt-oss-20b/i,
-  /8b-instant/i,
-];
-
-const EXCLUDED_GROQ_MODEL_PATTERN =
-  /whisper|tts|orpheus|guard|safeguard|embed|rerank|vision-preview/i;
+export const GROQ_CHAT_COMPLETIONS_URL =
+  "https://api.groq.com/openai/v1/chat/completions";
 
 export interface ExtractionOptions {
   apiKey?: string;
@@ -125,17 +114,10 @@ export function buildGeminiExtractionPrompt(
 }
 
 function parseJsonObjectText(rawText: string): Record<string, unknown> {
-  const withoutFences = rawText
+  const cleaned = rawText
     .replace(/^```(?:json)?\s*/i, "")
     .replace(/\s*```$/i, "")
     .trim();
-
-  const firstBrace = withoutFences.indexOf("{");
-  const lastBrace = withoutFences.lastIndexOf("}");
-  const cleaned =
-    firstBrace !== -1 && lastBrace > firstBrace
-      ? withoutFences.slice(firstBrace, lastBrace + 1)
-      : withoutFences;
 
   let parsed: unknown;
   try {
@@ -359,189 +341,89 @@ export function sanitizeExtractedValues(
   };
 }
 
-function rankGroqModel(id: string): number {
-  const index = PREFERRED_GROQ_MODEL_PATTERNS.findIndex((pattern) =>
-    pattern.test(id),
-  );
-  return index === -1 ? PREFERRED_GROQ_MODEL_PATTERNS.length : index;
-}
-
-async function discoverGroqChatModels(
-  groqApiKey: string,
-  timeoutMs: number,
-): Promise<string[]> {
-  const configured = (process.env.GROQ_EXTRACTION_MODEL ?? "").trim();
-  const discovered: string[] = [];
-
-  try {
-    const response = await fetch(`${GROQ_API_BASE_URL}/models`, {
-      method: "GET",
-      headers: {
-        Authorization: `Bearer ${groqApiKey}`,
-      },
-      signal: AbortSignal.timeout(Math.min(timeoutMs, 10_000)),
-    });
-
-    if (response.ok) {
-      const payload = (await response.json().catch(() => null)) as {
-        data?: { id?: unknown; active?: unknown }[];
-      } | null;
-
-      const models = Array.isArray(payload?.data) ? payload.data : [];
-      const activeChatIds = models
-        .filter(
-          (item): item is { id: string; active?: boolean } =>
-            typeof item?.id === "string" &&
-            item.active !== false &&
-            !EXCLUDED_GROQ_MODEL_PATTERN.test(item.id),
-        )
-        .map((item) => item.id)
-        .sort((a, b) => rankGroqModel(a) - rankGroqModel(b));
-
-      discovered.push(...activeChatIds);
-    }
-  } catch {
-    // Fall back to static candidates below if /models lookup fails.
-  }
-
-  const ordered = [
-    ...(configured ? [configured] : []),
-    ...discovered,
-    "llama-3.1-8b-instant",
-    "openai/gpt-oss-20b",
-    "qwen/qwen3-32b",
-  ];
-
-  return Array.from(new Set(ordered)).slice(0, 4);
-}
-
-async function callGroqChatCompletion(
-  prompt: string,
-  groqApiKey: string,
-  model: string,
-  useJsonObjectMode: boolean,
-  timeoutMs: number,
-): Promise<Response> {
-  const body: Record<string, unknown> = {
-    model,
-    temperature: 0,
-    messages: [
-      {
-        role: "system",
-        content:
-          "You extract structured JSON fields from Bangla, English, or Banglish business voice transcripts. Output ONLY a raw JSON object with no markdown or extra text.",
-      },
-      {
-        role: "user",
-        content: prompt,
-      },
-    ],
-  };
-
-  if (useJsonObjectMode) {
-    body.response_format = { type: "json_object" };
-  }
-
-  return fetch(`${GROQ_API_BASE_URL}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${groqApiKey}`,
-    },
-    body: JSON.stringify(body),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-}
-
 async function extractWithGroqFallback(
   prompt: string,
   schema: FormJsonSchema,
   groqApiKey: string,
   timeoutMs: number,
 ): Promise<ExtractionResult> {
-  const candidateModels = await discoverGroqChatModels(groqApiKey, timeoutMs);
+  const groqModel = (
+    process.env.GROQ_EXTRACTION_MODEL ?? DEFAULT_GROQ_EXTRACTION_MODEL
+  ).trim();
 
-  let lastStatus = 502;
-
-  for (const model of candidateModels) {
-    for (const useJsonObjectMode of [true, false]) {
-      let response: Response;
-      try {
-        response = await callGroqChatCompletion(
-          prompt,
-          groqApiKey,
-          model,
-          useJsonObjectMode,
-          timeoutMs,
-        );
-      } catch (error) {
-        if (error instanceof Error && error.name === "TimeoutError") {
-          throw new ExtractionError(
-            "Field extraction timed out. Please try again.",
-            504,
-          );
-        }
-        throw new ExtractionError("Could not reach extraction service.", 502);
-      }
-
-      if (response.ok) {
-        const payload = (await response.json().catch(() => null)) as {
-          choices?: { message?: { content?: string } }[];
-        } | null;
-        const rawText = payload?.choices?.[0]?.message?.content?.trim() ?? "";
-        if (!rawText) {
-          throw new ExtractionError(
-            "Extraction model returned an empty response.",
-            502,
-          );
-        }
-
-        const rawExtracted = parseJsonObjectText(rawText);
-        const sanitized = sanitizeExtractedValues(schema, rawExtracted);
-
-        return {
-          ...sanitized,
-          model,
-        };
-      }
-
-      lastStatus = response.status;
-      const errText = await response.text().catch(() => "");
-      console.error(
-        `[VoiceDoc extraction] Groq attempt failed (model=${model}, jsonMode=${useJsonObjectMode}, status=${response.status}): ${errText.slice(0, 300)}`,
+  let response: Response;
+  try {
+    response = await fetch(GROQ_CHAT_COMPLETIONS_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${groqApiKey}`,
+      },
+      body: JSON.stringify({
+        model: groqModel,
+        temperature: 0,
+        response_format: { type: "json_object" },
+        messages: [
+          {
+            role: "system",
+            content:
+              "You extract structured JSON fields from Bangla, English, or Banglish business voice transcripts. Return only a valid JSON object matching the requested schema.",
+          },
+          {
+            role: "user",
+            content: prompt,
+          },
+        ],
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (error) {
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw new ExtractionError(
+        "Field extraction timed out. Please try again.",
+        504,
       );
-
-      if (
-        response.status === 401 ||
-        response.status === 403 ||
-        response.status === 429
-      ) {
-        if (lastStatus === 429) {
-          throw new ExtractionError(
-            "Extraction rate limit reached. Please wait a moment and retry.",
-            429,
-          );
-        }
-        throw new ExtractionError(
-          "Extraction service authentication failed.",
-          502,
-        );
-      }
-
-      if (
-        response.status === 404 ||
-        errText.includes("model_not_found") ||
-        errText.includes("does not exist")
-      ) {
-        break;
-      }
     }
+    throw new ExtractionError("Could not reach extraction service.", 502);
   }
 
-  throw new ExtractionError(
-    "Extraction service failed to process the transcript.",
-    502,
-  );
+  if (!response.ok) {
+    if (response.status === 429) {
+      throw new ExtractionError(
+        "Extraction rate limit reached. Please wait a moment and retry.",
+        429,
+      );
+    }
+    if (response.status === 401 || response.status === 403) {
+      throw new ExtractionError(
+        "Extraction service authentication failed.",
+        502,
+      );
+    }
+    throw new ExtractionError(
+      "Extraction service failed to process the transcript.",
+      502,
+    );
+  }
+
+  const payload = (await response.json().catch(() => null)) as {
+    choices?: { message?: { content?: string } }[];
+  } | null;
+  const rawText = payload?.choices?.[0]?.message?.content?.trim() ?? "";
+  if (!rawText) {
+    throw new ExtractionError(
+      "Extraction model returned an empty response.",
+      502,
+    );
+  }
+
+  const rawExtracted = parseJsonObjectText(rawText);
+  const sanitized = sanitizeExtractedValues(schema, rawExtracted);
+
+  return {
+    ...sanitized,
+    model: groqModel,
+  };
 }
 
 export async function extractFieldsWithGemini(

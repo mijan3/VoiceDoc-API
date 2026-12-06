@@ -33,7 +33,7 @@ export class TranscriptionError extends Error {
 }
 
 const DEFAULT_DOMAIN_PROMPT =
-  "Bangla, English, and Banglish business voice note for sales, stock, delivery, expenses, and customer visits in Bangladesh.";
+  "রহিম স্টোর, মিজানুর রহমান, চাল, বস্তা, টাকা, বিক্রি করেছি, বাকি, নগদ, অর্ডার, ডেলিভারি, খরচ। Bangla and English business voice note: daily sales, stock, paid, due, cash, customer visit in Bangladesh.";
 
 export function normalizeTranscriptionLanguage(
   value: unknown,
@@ -138,8 +138,12 @@ export async function transcribeAudioBuffer(
     );
   }
 
+  const resolvedLanguage =
+    options.language ??
+    normalizeTranscriptionLanguage(process.env.TRANSCRIPTION_DEFAULT_LANGUAGE);
+
   const formData = buildGroqTranscriptionFormData(bytes, audioMeta, {
-    language: options.language,
+    language: resolvedLanguage,
     prompt: options.prompt,
   });
 
