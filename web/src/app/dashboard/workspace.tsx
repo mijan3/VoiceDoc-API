@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { BrandMark, Icon } from "../visuals";
 import { useRouter } from "next/navigation";
 import {
   confirmedEntriesToCsv,
@@ -138,14 +139,14 @@ const LANGUAGE_LABELS: Record<TranscriptionLanguageOption, string> = {
 };
 
 const button =
-  "rounded bg-blue-700 px-4 py-2 text-sm font-medium text-white disabled:opacity-50";
+  "vd-btn vd-primary rounded bg-blue-700 px-4 py-2 text-sm font-medium text-white disabled:opacity-50";
 const confirmButton =
-  "rounded bg-emerald-700 px-3.5 py-1.5 text-sm font-medium text-white disabled:opacity-50";
+  "vd-btn vd-confirm rounded bg-emerald-700 px-3.5 py-1.5 text-sm font-medium text-white disabled:opacity-50";
 const secondaryButton =
-  "rounded border border-slate-400 bg-white px-3 py-1.5 text-sm font-medium text-slate-900 disabled:opacity-50";
+  "vd-btn vd-secondary rounded border border-slate-400 bg-white px-3 py-1.5 text-sm font-medium text-slate-900 disabled:opacity-50";
 const dangerButton =
-  "rounded border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-800 disabled:opacity-50";
-const input = "w-full rounded border border-slate-400 p-2 text-sm";
+  "vd-btn vd-danger rounded border border-red-300 bg-red-50 px-2.5 py-1 text-xs font-medium text-red-800 disabled:opacity-50";
+const input = "vd-input w-full rounded border border-slate-400 p-2 text-sm";
 
 function buildSearchUrl(filters: SearchFiltersState): string {
   const params = new URLSearchParams();
@@ -1234,12 +1235,12 @@ export default function Workspace({ email }: { email: string }) {
   }
 
   return (
-    <main className="mx-auto max-w-3xl space-y-8 p-6">
-      <header className="space-y-3">
-        <h1 className="text-3xl font-bold">VoiceDoc workspace</h1>
+    <main className="vd-workspace">
+      <header className="vd-work-header">
+        <h1><BrandMark />VoiceDoc workspace</h1>
         <p>{email}</p>
         <button
-          className={button}
+          className="vd-action vd-outline"
           disabled={busy || recording}
           onClick={() =>
             void run(async () => {
@@ -1249,15 +1250,23 @@ export default function Workspace({ email }: { email: string }) {
             })
           }
         >
-          Sign out
+          <Icon name="exit" /> Sign out
         </button>
       </header>
+
+      <nav className="vd-nav" aria-label="Workspace sections">
+        <a href="#voice"><Icon name="mic" />Voice notes</a>
+        <a href="#review"><Icon name="review" />Review</a>
+        <a href="#records"><Icon name="search" />Records</a>
+        <a href="#telegram"><Icon name="send" />Telegram</a>
+        <a href="#builder"><Icon name="form" />Form builder</a>
+      </nav>
 
       <p role="status" className="rounded bg-slate-100 p-3 text-slate-900">
         {message || "Your private forms, drafts, and audio."}
       </p>
 
-      <section className="space-y-4 rounded border border-slate-300 p-4">
+      <section id="voice" className="vd-panel space-y-4 rounded border border-slate-300 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-semibold">
             Voice recording &amp; transcription
@@ -1272,7 +1281,7 @@ export default function Workspace({ email }: { email: string }) {
           transcribe any private audio file below.
         </p>
 
-        <div className="grid gap-3 sm:grid-cols-2">
+        <div className="vd-recorder grid gap-3 sm:grid-cols-2">
           <label className="block space-y-1 text-sm font-medium">
             <span>Speech language hint</span>
             <select
@@ -1303,12 +1312,12 @@ export default function Workspace({ email }: { email: string }) {
                 disabled={busy}
                 onClick={() => void startRecording()}
               >
-                Start microphone recording
+                <Icon name="mic" /> Start microphone recording
               </button>
             ) : (
               <button
                 type="button"
-                className="rounded bg-red-700 px-4 py-2 text-sm font-medium text-white"
+                className="vd-btn vd-stop rounded bg-red-700 px-4 py-2 text-sm font-medium text-white"
                 onClick={stopRecording}
               >
                 Stop recording ({formatSeconds(recordingSeconds)})
@@ -1353,7 +1362,7 @@ export default function Workspace({ email }: { email: string }) {
           </div>
         )}
 
-        <form className="space-y-3 border-t border-slate-200 pt-3" onSubmit={upload}>
+        <form className="vd-upload space-y-3 border-t border-slate-200 pt-3" onSubmit={upload}>
           <label className="block space-y-1 text-sm font-medium">
             <span>
               Or upload an existing audio file (WAV, MP3, OGG, WebM up to 2 MiB)
@@ -1472,7 +1481,7 @@ export default function Workspace({ email }: { email: string }) {
         )}
       </section>
 
-      <section className="space-y-4 rounded border border-slate-300 p-4">
+      <section id="review" className="vd-panel space-y-4 rounded border border-slate-300 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-semibold">
             AI field extraction, human review &amp; confirmation
@@ -1601,10 +1610,11 @@ export default function Workspace({ email }: { email: string }) {
             <h3 className="text-base font-semibold">
               Entries ({filteredEntries.length})
             </h3>
-            <div className="flex gap-1.5 text-xs">
+            <div className="vd-tabs flex gap-1.5 text-xs">
               {(["all", "draft", "confirmed"] as const).map((tab) => (
                 <button
                   key={tab}
+                  aria-pressed={entryFilter === tab}
                   type="button"
                   className={
                     entryFilter === tab
@@ -1749,7 +1759,7 @@ export default function Workspace({ email }: { email: string }) {
         </div>
       </section>
 
-      <section className="space-y-4 rounded border border-slate-300 p-4">
+      <section id="records" className="vd-panel space-y-4 rounded border border-slate-300 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-semibold">
             Confirmed records search &amp; export
@@ -1912,7 +1922,7 @@ export default function Workspace({ email }: { email: string }) {
         )}
       </section>
 
-      <section className="space-y-4 rounded border border-slate-300 p-4">
+      <section id="telegram" className="vd-panel space-y-4 rounded border border-slate-300 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-semibold">Telegram Bot integration</h2>
           <span
@@ -2064,7 +2074,7 @@ export default function Workspace({ email }: { email: string }) {
         )}
       </section>
 
-      <section className="space-y-4 rounded border border-slate-300 p-4">
+      <section id="builder" className="vd-panel space-y-4 rounded border border-slate-300 p-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-xl font-semibold">
             {editingForm

@@ -17,7 +17,7 @@ async function PrivateDashboard() {
 
 export default function DashboardPage() {
   return (
-    <Suspense fallback={<p className="p-8">Loading your workspace…</p>}>
+    <Suspense fallback={<p className="vd-loading">Loading your workspace…</p>}>
       <PrivateDashboard />
     </Suspense>
   );
