@@ -1,4 +1,6 @@
 "use client";
+import Link from "next/link";
+import { BrandMark } from "../visuals";
 import { useState } from "react";
 import { createClient } from "@/lib/supabase/client";
 export default function LoginPage() {
@@ -17,12 +19,18 @@ export default function LoginPage() {
       setBusy(false);
     }
   }
-  return <main className="mx-auto max-w-lg space-y-5 p-8">
-    <h1 className="text-3xl font-bold">Sign in to VoiceDoc</h1>
-    <p>Save your forms and voice notes in your own account.</p>
-    <button className="rounded bg-blue-700 px-5 py-3 text-white disabled:opacity-50" disabled={busy} onClick={login}>
-      {busy ? "Opening Google…" : "Continue with Google"}
-    </button>
-    <p role="status">{message}</p>
-  </main>;
+  return (
+    <main className="vd-auth">
+      <div className="vd-auth-card">
+        <Link href="/" className="vd-logo"><BrandMark />VoiceDoc</Link>
+        <h1>Sign in to VoiceDoc</h1>
+        <p>Save your forms and voice notes in your own account.</p>
+        <button className="vd-action vd-google" disabled={busy} onClick={login}>
+          <span aria-hidden="true">G</span>
+          {busy ? "Opening Google…" : "Continue with Google"}
+        </button>
+        <p role="status">{message}</p>
+      </div>
+    </main>
+  );
 }
